@@ -28,4 +28,73 @@ def load_catalog(landing_dir) -> dict[str, str]:
 
 def read_sales_file(path, business_date: dt.date, catalog: dict[str, str]) -> Batch:
     """T4. Read one POS file: valid de-duplicated rows, rejects with line numbers (DATASET.md §2)."""
-    raise NotImplementedError
+    path = Path(path)
+    batch = Batch(file_name=path.name)
+    seen = set()                                    # (receipt_id, line_no) we already kept
+
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        header = f.readline()
+        f.seek(0)
+        delimiter = ";" if ";" in header else ","
+        reader = csv.DictReader(f, delimiter=delimiter, restval="")
+
+        for raw in reader:
+            batch.rows_read += 1
+            row, reason = check_row(raw, business_date, catalog)
+            if reason:
+                batch.rejects.append((reader.line_num, reason))
+                continue
+
+            key = (row["receipt_id"], row["line_no"])
+            if key in seen:
+                batch.duplicates += 1
+                continue
+            seen.add(key)
+            batch.rows.append(row)
+
+    return batch
+
+
+def check_row(raw: dict, business_date: dt.date, catalog: dict[str, str]):
+    """Return (row, None) for a valid line or (None, reason) for a bad one.
+    The order of the checks matters: the first problem wins."""
+    try:
+        sold_at = parsing.parse_sold_at(raw["sold_at"])
+    except ValueError:
+        return None, "BAD_TIMESTAMP"
+
+    if parsing.business_date_of(sold_at) != business_date:
+        return None, "WRONG_DATE"
+
+    sku = "".join(raw["sku"].split()).upper()
+    if sku not in catalog:
+        return None, "UNKNOWN_SKU"
+
+    try:
+        qty = parsing.parse_qty(raw["qty"], catalog[sku])
+    except ValueError:
+        return None, "BAD_QTY"
+
+    try:
+        unit_price = parsing.parse_price(raw["unit_price"])
+    except ValueError:
+        return None, "BAD_PRICE"
+
+    try:
+        discount = parsing.parse_discount(raw["discount"])
+    except ValueError:
+        return None, "BAD_DISCOUNT"
+
+    amount = (qty * unit_price * (1 - discount)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+    row = {
+        "receipt_id": raw["receipt_id"],
+        "line_no": int(raw["line_no"]),
+        "sold_at": sold_at,
+        "sku": sku,
+        "qty": qty,
+        "unit_price": unit_price,
+        "discount": discount,
+        "amount": amount,
+        "payment": raw["payment"].upper(),
+    }
+    return row, None
